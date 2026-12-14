@@ -78,6 +78,7 @@ public sealed class RecorderService : IDisposable
     private bool _softwareRetryDone;
     private bool _disposed;
     private int _generation;
+    private const int SaveTimeoutSeconds = 20;
 
     private RecordingState _state = RecordingState.Idle;
 
@@ -165,8 +166,7 @@ public sealed class RecorderService : IDisposable
         }
 
         SetState(RecordingState.Finishing);
-
-        _ = Task.Run(() => StartAttempt(snapshot, true));
+        StartAttempt(snapshot, true);
     }
 
     public void Stop()
@@ -197,7 +197,8 @@ public sealed class RecorderService : IDisposable
             catch (Exception ex)
             {
                 RaiseError("Could not stop recording cleanly: " + ex.Message, true);
-                CleanupRecorder();
+                InvalidateGeneration();
+                CleanupRecorder(false);
                 SetState(RecordingState.Error);
             }
         });
@@ -235,7 +236,8 @@ public sealed class RecorderService : IDisposable
             catch (Exception ex)
             {
                 RaiseError("Could not pause recording: " + ex.Message, true);
-                CleanupRecorder();
+                InvalidateGeneration();
+                CleanupRecorder(false);
                 SetState(RecordingState.Error);
             }
         });
@@ -273,7 +275,8 @@ public sealed class RecorderService : IDisposable
             catch (Exception ex)
             {
                 RaiseError("Could not resume recording: " + ex.Message, true);
-                CleanupRecorder();
+                InvalidateGeneration();
+                CleanupRecorder(false);
                 SetState(RecordingState.Error);
             }
         });
@@ -286,8 +289,13 @@ public sealed class RecorderService : IDisposable
             return;
         }
 
-        _disposed = true;
-        CleanupRecorder();
+        lock (_sync)
+        {
+            _disposed = true;
+            _generation++;
+        }
+
+        CleanupRecorder(true);
     }
 
     private void StartAttempt(AppSettings settings, bool useHardware)
@@ -351,7 +359,7 @@ public sealed class RecorderService : IDisposable
             return;
         }
 
-        CleanupRecorder();
+        CleanupRecorder(true);
 
         lock (_sync)
         {
@@ -453,16 +461,16 @@ public sealed class RecorderService : IDisposable
 
         int quality = settings.Quality switch
         {
-            VideoQuality.Low => 55,
+            VideoQuality.Low => 72,
             VideoQuality.High => 90,
-            _ => 75
+            _ => 82
         };
 
         int bitrate = settings.Quality switch
         {
             VideoQuality.Low => 4_000_000,
-            VideoQuality.High => 14_000_000,
-            _ => 8_000_000
+            VideoQuality.High => 16_000_000,
+            _ => 10_000_000
         };
 
         if (settings.Fps == RecordingFps.Fps60)
@@ -472,7 +480,7 @@ public sealed class RecorderService : IDisposable
 
         H264VideoEncoder encoder = new()
         {
-            BitrateMode = H264BitrateControlMode.UnconstrainedVBR,
+            BitrateMode = H264BitrateControlMode.Quality,
             EncoderProfile = H264Profile.High
         };
 
@@ -500,8 +508,8 @@ public sealed class RecorderService : IDisposable
                 IsLowLatencyEnabled = false,
                 IsThrottlingDisabled = false,
                 IsFixedFramerate = true,
-                IsFragmentedMp4Enabled = false,
-                IsMp4FastStartEnabled = true,
+                IsFragmentedMp4Enabled = true,
+                IsMp4FastStartEnabled = false,
                 Framerate = (int)settings.Fps,
                 Quality = quality,
                 Bitrate = bitrate
@@ -596,9 +604,14 @@ public sealed class RecorderService : IDisposable
         lock (_sync)
         {
             _stopwatch.Stop();
+
+            // Important: old recorder events must not fire again.
+            _generation++;
         }
 
-        CleanupRecorder();
+        // Important: do NOT call Stop() here. That caused the save loop.
+        CleanupRecorder(false);
+
         SetState(RecordingState.Idle);
         Finished?.Invoke(this, new RecordingFinishedEventArgs(path));
     }
@@ -631,12 +644,15 @@ public sealed class RecorderService : IDisposable
             {
                 _softwareRetryDone = true;
             }
+
+            _generation++;
         }
 
         if (retry)
         {
             RaiseError("Hardware encoding failed. Trying software encoding. " + error, false);
-            CleanupRecorder();
+            CleanupRecorder(false);
+            TryDeleteOutputFile(outputPath);
             SetState(RecordingState.Finishing);
 
             _ = Task.Run(() =>
@@ -654,7 +670,7 @@ public sealed class RecorderService : IDisposable
             return;
         }
 
-        CleanupRecorder();
+        CleanupRecorder(false);
         SetState(RecordingState.Error);
         RaiseError("Recording failed: " + error, true);
     }
@@ -708,6 +724,8 @@ public sealed class RecorderService : IDisposable
             {
                 _softwareRetryDone = true;
             }
+
+            _generation++;
         }
 
         if (retry)
@@ -716,7 +734,8 @@ public sealed class RecorderService : IDisposable
                 "Hardware encoding did not start. Trying software encoding. " + exception.Message,
                 false);
 
-            CleanupRecorder();
+            CleanupRecorder(false);
+            TryDeleteOutputFile(outputPath);
             SetState(RecordingState.Finishing);
 
             _ = Task.Run(() =>
@@ -734,12 +753,12 @@ public sealed class RecorderService : IDisposable
             return;
         }
 
-        CleanupRecorder();
+        CleanupRecorder(false);
         SetState(RecordingState.Error);
         RaiseError("Could not start recording: " + exception.Message, true);
     }
 
-    private void CleanupRecorder()
+    private void CleanupRecorder(bool stopRecorder)
     {
         Recorder? recorder;
         EventHandler<RecordingCompleteEventArgs>? completedHandler;
@@ -779,13 +798,16 @@ public sealed class RecorderService : IDisposable
                 recorder.OnStatusChanged -= statusHandler;
             }
 
-            try
+            if (stopRecorder)
             {
-                recorder.Stop();
-            }
-            catch
-            {
-                // Stop may fail if the recorder already finished.
+                try
+                {
+                    recorder.Stop();
+                }
+                catch
+                {
+                    // Stop may fail if the recorder already finished.
+                }
             }
 
             try
@@ -817,18 +839,6 @@ public sealed class RecorderService : IDisposable
     {
         foreach (object resource in resources)
         {
-            try
-            {
-                if (resource is RecordingSourceBase source)
-                {
-                    source.Dispose();
-                }
-            }
-            catch
-            {
-                // Ignore cleanup errors.
-            }
-
             try
             {
                 if (resource is IDisposable disposable)
@@ -890,6 +900,14 @@ public sealed class RecorderService : IDisposable
         }
     }
 
+    private void InvalidateGeneration()
+    {
+        lock (_sync)
+        {
+            _generation++;
+        }
+    }
+
     private static AppSettings CloneSettings(AppSettings settings)
     {
         string json = JsonSerializer.Serialize(settings);
@@ -922,6 +940,26 @@ public sealed class RecorderService : IDisposable
             {
                 return path;
             }
+        }
+    }
+
+    private static void TryDeleteOutputFile(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+            // Never crash because a failed partial file cannot be deleted.
         }
     }
 
@@ -964,4 +1002,5 @@ public sealed class RecorderService : IDisposable
         };
     }
 }
+
 
